@@ -26,6 +26,10 @@
 
 #include <algorithm>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 #include <atomic>
 #include <bitset>
 #include <cerrno>
@@ -88,6 +92,34 @@ bool FlipAheadEnabled() {
 }
 
 namespace {
+
+// How many dwords from `va` (at most `max_dwords`) this process can read. The shader sweeps walk a
+// 64 Ki dword window from PGM_LO/HI without a registered size, and a shader near the end of its mapping
+// (or one the title already freed) would run them into an unmapped page: GT7 crashed entering GT Auto
+// in CountDot2c that way. process_vm_readv on ourselves gives EFAULT instead of SIGSEGV, and with one
+// iovec per page its partial transfer stops at the first page that cannot be read.
+uint32_t ReadableDwords(uint64_t va, uint32_t max_dwords) {
+#if defined(__linux__)
+	constexpr uint64_t                     page    = 4096;
+	constexpr size_t                       max_iov = 72; // 64 Ki dwords = 64 pages, +1 when unaligned
+	static thread_local std::array<uint8_t, page> sink;
+	struct iovec                           local[max_iov];
+	struct iovec                           remote[max_iov];
+	const uint64_t                         end = va + static_cast<uint64_t>(max_dwords) * 4u;
+	size_t                                 n   = 0;
+	for (uint64_t a = va; a < end && n < max_iov;) {
+		const uint64_t next = std::min(end, (a & ~(page - 1u)) + page);
+		local[n]            = {sink.data(), static_cast<size_t>(next - a)};
+		remote[n]           = {reinterpret_cast<void*>(a), static_cast<size_t>(next - a)};
+		n++;
+		a = next;
+	}
+	const ssize_t got = ::process_vm_readv(::getpid(), local, n, remote, n, 0);
+	return got > 0 ? static_cast<uint32_t>(static_cast<size_t>(got) / 4u) : 0u;
+#else
+	return max_dwords;
+#endif
+}
 
 double NowSecShadow() {
 	struct timespec ts;
@@ -8302,8 +8334,17 @@ private:
 				continue;
 			}
 			// Guest VA == host VA in Kyty, so the ISA is readable through the pointer.
-			const auto* code = reinterpret_cast<const uint32_t*>(va);
-			Dot2cScan   scan = CountDot2c(std::span<const uint32_t>(code, 1u << 16u));
+			// Only as far as the pages are readable (ReadableDwords).
+			const auto*    code   = reinterpret_cast<const uint32_t*>(va);
+			const uint32_t window = ReadableDwords(va, 1u << 16u);
+			if (window == 0) {
+				if (m_unreadable_shaders++ < 16) {
+					std::fprintf(stderr, "native shadow: shader 0x%llx is not readable; not scanned\n",
+					             static_cast<unsigned long long>(va));
+				}
+				continue;
+			}
+			Dot2cScan scan = CountDot2c(std::span<const uint32_t>(code, window));
 			m_shaders_scanned++;
 			m_dot2c_sites += scan.sites;
 			m_dot_ops += scan.dot_ops;
@@ -8318,9 +8359,14 @@ private:
 				std::function<bool(uint64_t)> readable;
 #if KYTY_GEM_BACKING_SUPPORTED
 				if (GemBacking* gem = m_gem; gem != nullptr) {
-					readable = [gem](uint64_t addr) { return gem->IsGpuMapped(addr); };
+					readable = [gem, va, window](uint64_t addr) {
+						return addr < va + 4ull * window && gem->IsGpuMapped(addr);
+					};
 				}
 #endif
+				if (!readable) {
+					readable = [va, window](uint64_t addr) { return addr < va + 4ull * window; };
+				}
 				ShaderScanDetect(va, scan.dwords, readable);
 			}
 			if (m_audit) {
@@ -9519,6 +9565,7 @@ private:
 	uint32_t           m_gds_refused       = 0;
 	double        m_timeout_sec    = kDefaultTimeoutSec;
 	uint32_t      m_shaders_scanned = 0;
+	uint32_t      m_unreadable_shaders = 0; // shaders ReadableDwords found no readable word of
 	uint32_t      m_dot2c_sites    = 0;
 	uint32_t      m_dot_ops = 0; // dot instructions other than v_dot2c_f32_f16 in scanned shaders
 	uint32_t      m_decode_stops   = 0;
